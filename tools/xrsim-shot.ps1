@@ -23,6 +23,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+function Get-XrSimProjectionViewCount($layers) {
+    $count = 0
+    foreach ($layer in $layers) {
+        # Quads/cylinders do not have viewCount. The caller may enable strict
+        # mode, and projection need not be the first composition layer.
+        if ($layer.type -eq 'projection') {
+            $views = $layer.PSObject.Properties['viewCount']
+            if (-not $views) { throw 'Projection capture layer has no viewCount' }
+            $count += [int]$views.Value
+        }
+    }
+    return $count
+}
 $stateScript = Join-Path $PSScriptRoot "xrsim-state.ps1"
 $cmdScript   = Join-Path $PSScriptRoot "xrsim-cmd.ps1"
 
@@ -56,7 +69,10 @@ $capSeqBefore = [int]$s.captureSeq
 & $cmdScript -Dir $Dir -Quiet "shot $tag" | Out-Null
 # The capture is consumed by a submitted frame, so step mode needs one granted.
 if ($stepping) { & $cmdScript -Dir $Dir -Quiet "step 2" | Out-Null }
-& $stateScript -Dir $Dir -For "captureSeq+1" -TimeoutSec $TimeoutSec -Quiet | Out-Null
+# The command helper waits for acknowledgement. A fast capture may finish
+# before it returns; a relative wait here would demand an extra, unrequested
+# capture. Bind the wait to the sequence sampled before requesting this shot.
+& $stateScript -Dir $Dir -For "captureSeq=$($capSeqBefore + 1)" -TimeoutSec $TimeoutSec -Quiet | Out-Null
 
 $capDir = Join-Path $Dir "capture"
 $jsonPath = Join-Path $capDir "$tag.json"
@@ -109,7 +125,7 @@ if (-not $Quiet) {
     Layers        = [int]$j.layerCount
     LayerTypes    = $types
     QuadLayers    = $quads.Count
-    ProjViews     = $(if ($j.layers.Count -gt 0 -and $j.layers[0].viewCount) { [int]$j.layers[0].viewCount } else { 0 })
+    ProjViews     = Get-XrSimProjectionViewCount $j.layers
     MeanLumaL     = [double]$j.stats.meanLumaL
     MeanLumaR     = [double]$j.stats.meanLumaR
     NonBlackPctL  = [double]$j.stats.nonBlackPctL
