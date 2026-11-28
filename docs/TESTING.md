@@ -45,6 +45,18 @@ the hold (a logged retry, or for the rename case the command applied while the
 DELETE handle was still open), and ends with the command applied exactly once
 and acknowledged in `ack.txt`.
 
+The exit probe runs one case per process too, in x86 and x64, and its verdict is
+the process exit code. `leak-instance` returns from `main` with a headless
+instance live, and `leak-session` with a D3D11 instance and session live, so the
+control thread, and in the second case the capture-encode thread, are running
+at exit. Each first requires `xrsim.log` to show those threads started. Both
+must exit 0. Before the `DllMain` fix, the threads' static destructors ended
+every such host with 0xC0000409. Each leak case fails on a runtime that detaches
+only the other thread. `destroy-unload` runs create, destroy and `FreeLibrary`
+twice, as the OpenXR loader does around each instance. It requires the DLL to
+leave the process each time, which proves its `FreeLibrary` detach ran, and to
+load again cleanly.
+
 ## Current validated matrix
 
 On the development host, both x86 and x64 passed:

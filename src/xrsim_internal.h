@@ -265,6 +265,7 @@ extern FrameGate g_gate;
 // The control channel (xrsim_control.cpp).
 void control_start();
 void control_stop();
+void control_detach_thread_at_process_exit();  // DllMain, process termination only
 void control_apply_pending();          // called inside xrWaitFrame, the commit point
 void control_write_state();
 void rig_staging_init();
@@ -312,6 +313,7 @@ struct SimSubmission {
 
 void compositor_init();
 void compositor_shutdown();
+void compositor_detach_thread_at_process_exit();  // DllMain, process termination only
 void compositor_on_end_frame(const SimSubmission& sub, bool capture);
 void compositor_note_layers(const SimSubmission& sub);
 uint32_t compositor_last_layer_count();

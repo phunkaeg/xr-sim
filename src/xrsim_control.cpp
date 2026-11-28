@@ -1019,6 +1019,14 @@ void control_stop() {
     write_state_json();
 }
 
+// DllMain calls this only at process termination, when Windows has already
+// terminated every other thread. A host that never called xrDestroyInstance
+// leaves g_thread joinable, and its static destructor would call
+// std::terminate. Detaching a dead thread only closes its handle.
+void control_detach_thread_at_process_exit() {
+    if (g_thread.joinable()) g_thread.detach();
+}
+
 // THE COMMIT POINT. Called from inside xrWaitFrame.
 void control_apply_pending() {
     std::lock_guard<std::mutex> lock(g_pendingMutex);

@@ -29,6 +29,25 @@
 - Added x86/x64 control-channel regressions for an exclusive hold, an in-place
   truncate-then-write, and a rename-over writer still holding DELETE access,
   each with stale-file suppression and exactly-once application checks.
+- Fixed hosts that exit without `xrDestroyInstance` ending with exit code
+  0xC0000409 instead of their own. The control-channel and capture-encode
+  threads are global `std::thread`s that only instance and session teardown
+  join. ExitProcess terminates both threads and then runs the DLL's static
+  destructors, where a still-joinable `std::thread` calls `std::terminate`:
+  abort, then `__fastfail`, with no WER report and no dump. `DllMain` now
+  detaches both threads on a terminating `DLL_PROCESS_DETACH` (non-NULL
+  `lpReserved`). That only closes the handles of threads the OS has already
+  ended, so nothing waits under the loader lock. `FreeLibrary` (NULL
+  `lpReserved`) is unchanged: after `xrDestroyInstance` both threads are
+  already joined. A leaked instance still skips `control_stop`'s final
+  `state.json` write, so the file keeps the last rate-limited write; writing
+  it from `DllMain` could block on a lock held by a thread the OS already
+  ended. A harness that needs the true final frame count must still destroy
+  the instance.
+- Added x86/x64 process-exit regressions: a leaked headless instance, a leaked
+  D3D11 instance and session with both threads live, and two
+  create/destroy/`FreeLibrary` cycles that must unload the DLL and load it
+  again. Each leak case fails on a runtime that detaches only the other thread.
 
 ## 0.1.0 - 2026-08-30
 

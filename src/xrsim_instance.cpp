@@ -932,11 +932,27 @@ xrNegotiateLoaderRuntimeInterface(const XrNegotiateLoaderInfo* loaderInfo,
     return XR_SUCCESS;
 }
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
+    // Nothing here may block: the loader lock is held, and the mod's own crash
+    // history in this repo is mostly loader-lock violations.
     if (reason == DLL_PROCESS_ATTACH) {
-        // No work in DllMain beyond this: the loader lock is held, and the mod's
-        // own crash history in this repo is mostly loader-lock violations.
         DisableThreadLibraryCalls(module);
+    } else if (reason == DLL_PROCESS_DETACH && reserved != nullptr) {
+        // Process termination; FreeLibrary passes NULL. If the app never called
+        // xrDestroyInstance, the control and encode std::threads are still
+        // joinable, and the static destructors the CRT runs right after this
+        // call would std::terminate: the host would end 0xC0000409 (abort,
+        // __fastfail) whatever exit code it chose. Windows has already
+        // terminated every other thread by now, so detaching only closes their
+        // handles. Nothing waits.
+        //
+        // FreeLibrary is deliberately left as it was. After a proper
+        // xrDestroyInstance both threads are already joined. Unloading with an
+        // instance still live would pull this code out from under running
+        // threads, and the loader lock leaves no non-blocking fix for that, so
+        // the misuse still fails loudly in ~thread.
+        xrsim::control_detach_thread_at_process_exit();
+        xrsim::compositor_detach_thread_at_process_exit();
     }
     return TRUE;
 }

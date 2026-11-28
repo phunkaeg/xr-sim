@@ -115,6 +115,30 @@ if(XRSIM_BUILD_TESTS)
             ENVIRONMENT "XRSIM_DIR=${CMAKE_BINARY_DIR}/test-state/control-${control_case}")
     endforeach()
 
+    # A host that exits without xrDestroyInstance must keep its own exit code
+    # (it used to end 0xC0000409); destroy-unload pins the loader's
+    # FreeLibrary-after-destroy path. Exit 77 is a missing-D3D11 skip. The
+    # timeout catches a fix that blocks at exit under the loader lock.
+    add_executable(xrsim_exit_probe tests/xrsim_exit_probe.cpp)
+    target_compile_features(xrsim_exit_probe PRIVATE cxx_std_17)
+    target_include_directories(xrsim_exit_probe PRIVATE third_party/openxr/include)
+    target_compile_definitions(xrsim_exit_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(xrsim_exit_probe PRIVATE d3d11)
+    set_target_properties(xrsim_exit_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    if(MSVC)
+        target_compile_options(xrsim_exit_probe PRIVATE /W4 /permissive- /utf-8)
+    endif()
+    foreach(exit_case leak-instance leak-session destroy-unload)
+        add_test(NAME xrsim_exit_${exit_case}
+                 COMMAND xrsim_exit_probe "$<TARGET_FILE:xrsim>" ${exit_case})
+        file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/test-state/exit-${exit_case}")
+        set_tests_properties(xrsim_exit_${exit_case} PROPERTIES
+            ENVIRONMENT "XRSIM_DIR=${CMAKE_BINARY_DIR}/test-state/exit-${exit_case}"
+            SKIP_RETURN_CODE 77
+            TIMEOUT 60)
+    endforeach()
+
     # Executes the compositor's own quad-pass shader bytes on WARP. Needs no runtime,
     # session or GPU; exit 77 is a missing-WARP skip.
     add_executable(xrsim_compositor_probe tests/xrsim_compositor_probe.cpp)

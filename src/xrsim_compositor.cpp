@@ -426,6 +426,13 @@ void compositor_shutdown() {
     g_ctx = nullptr;
 }
 
+// DllMain calls this only at process termination, as it does
+// control_detach_thread_at_process_exit: a D3D11 session that was never
+// destroyed leaves g_encodeThread joinable, and the encoder is already dead.
+void compositor_detach_thread_at_process_exit() {
+    if (g_encodeThread.joinable()) g_encodeThread.detach();
+}
+
 // ---------------------------------------------------------------------------
 // Compose one eye
 // ---------------------------------------------------------------------------
