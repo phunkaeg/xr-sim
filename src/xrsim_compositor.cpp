@@ -634,10 +634,10 @@ std::string build_json(const SimSubmission& sub, const std::vector<LayerStat>& s
               static_cast<long long>(sub.displayTime), session_state_name(sub.snap.state), w, height);
     out += buf;
 
+    const Pacing pace = pacing_read();
     sprintf_s(buf, "  \"pacing\": {\"mode\": \"%s\", \"hz\": %.2f, \"creditsLeft\": %u},\n",
-              g.pacing.mode == PaceMode::Step ? "step"
-                                              : (g.pacing.mode == PaceMode::Turbo ? "turbo" : "free"),
-              g.pacing.hz, g.pacing.credits);
+              pace.mode == PaceMode::Step ? "step" : (pace.mode == PaceMode::Turbo ? "turbo" : "free"),
+              pace.hz, pace.credits);
     out += buf;
 
     sprintf_s(buf, "  \"gate\": {\"waited\": %llu, \"begun\": %llu, \"ended\": %llu, "
@@ -702,10 +702,13 @@ std::string build_json(const SimSubmission& sub, const std::vector<LayerStat>& s
         if (isProj) {
             sprintf_s(buf, "    {\"i\": %u, \"type\": \"projection\", \"space\": \"%s\", "
                            "\"viewCount\": %u, \"fovDeg\": {\"l\": %.3f, \"r\": %.3f, \"u\": %.3f, "
-                           "\"d\": %.3f}, \"pixelsCoveredL\": %u, \"pixelsCoveredR\": %u}%s\n",
+                           "\"d\": %.3f}, \"depthViews\": %u, \"pixelsCoveredL\": %u, \"pixelsCoveredR\": %u}%s\n",
                       i, spaceName, L.viewCount, rad2deg(L.views[0].fov.angleLeft),
                       rad2deg(L.views[0].fov.angleRight), rad2deg(L.views[0].fov.angleUp),
-                      rad2deg(L.views[0].fov.angleDown), st.pixelsCovered[0], st.pixelsCovered[1],
+                      rad2deg(L.views[0].fov.angleDown),
+                      static_cast<unsigned>(L.depth[0].type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) +
+                      static_cast<unsigned>(L.depth[1].type == XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR),
+                      st.pixelsCovered[0], st.pixelsCovered[1],
                       (i + 1 < sub.layerCount) ? "," : "");
         } else {
             sprintf_s(buf, "    {\"i\": %u, \"type\": \"quad\", \"space\": \"%s\", "

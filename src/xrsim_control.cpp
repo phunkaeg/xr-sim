@@ -408,34 +408,41 @@ void apply_line(const char* line) {
 
     // --- pacing -------------------------------------------------------------
     if (a.is(0, "pace")) {
-        if (a.is(1, "free")) { g.pacing.mode = PaceMode::Free; if (a.n > 2) g.pacing.hz = a.f(2, 90.0f); }
-        else if (a.is(1, "step")) g.pacing.mode = PaceMode::Step;
-        else if (a.is(1, "turbo")) g.pacing.mode = PaceMode::Turbo;
-        else if (a.is(1, "timeout")) g.pacing.starveMs = a.u(2, kStepStarveMsDefault);
-        else if (a.is(1, "onstarve")) g.pacing.starveAdvance = !a.is(2, "hold");
-        else set_error("unknown pace mode '%s'", a.s(1));
-        pacing_wake();
+        Pacing pace = pacing_read();
+        if (a.is(1, "free")) { pace.mode = PaceMode::Free; if (a.n > 2) pace.hz = a.f(2, 90.0f); }
+        else if (a.is(1, "step")) pace.mode = PaceMode::Step;
+        else if (a.is(1, "turbo")) pace.mode = PaceMode::Turbo;
+        else if (a.is(1, "timeout")) pace.starveMs = a.u(2, kStepStarveMsDefault);
+        else if (a.is(1, "onstarve")) pace.starveAdvance = !a.is(2, "hold");
+        else { set_error("unknown pace mode '%s'", a.s(1)); return; }
+        pacing_configure(pace);
         return;
     }
     if (a.is(0, "step")) {
-        if (a.is(1, "on")) { g.pacing.mode = PaceMode::Step; return; }
-        if (a.is(1, "off")) { g.pacing.mode = PaceMode::Free; pacing_wake(); return; }
-        if (a.is(1, "timeout")) { g.pacing.starveMs = a.u(2, kStepStarveMsDefault); return; }
-        if (a.is(1, "onstarve")) { g.pacing.starveAdvance = !a.is(2, "hold"); return; }
-        pacing_grant(a.n > 1 ? a.u(1, 1) : 1);
+        Pacing pace = pacing_read();
+        if (a.is(1, "on")) pace.mode = PaceMode::Step;
+        else if (a.is(1, "off")) pace.mode = PaceMode::Free;
+        else if (a.is(1, "timeout")) pace.starveMs = a.u(2, kStepStarveMsDefault);
+        else if (a.is(1, "onstarve")) pace.starveAdvance = !a.is(2, "hold");
+        else { pacing_grant(a.n > 1 ? a.u(1, 1) : 1); return; }
+        pacing_configure(pace);
         return;
     }
     if (a.is(0, "refresh")) {
         const float hz = a.f(1, 90.0f);
         if (hz < 1.0f || hz > 1000.0f) { set_error("refresh out of range: %s", a.s(1)); return; }
-        g.pacing.hz = hz;
+        Pacing pace = pacing_read();
+        pace.hz = hz;
+        pacing_configure(pace);
         return;
     }
     if (a.is(0, "idle")) {
-        if (a.is(1, "off")) g.pacing.idleBlockMs = 0;
-        else if (a.is(1, "max")) g.pacing.idleMaxMs = a.u(2, kIdleMaxMsDefault);
-        else if (a.is(1, "on")) g.pacing.idleBlockMs = a.u(2, 5000);
-        else set_error("idle needs on, off or max");
+        Pacing pace = pacing_read();
+        if (a.is(1, "off")) pace.idleBlockMs = 0;
+        else if (a.is(1, "max")) pace.idleMaxMs = a.u(2, kIdleMaxMsDefault);
+        else if (a.is(1, "on")) pace.idleBlockMs = a.u(2, 5000);
+        else { set_error("idle needs on, off or max"); return; }
+        pacing_configure(pace);
         return;
     }
 
@@ -571,9 +578,10 @@ void apply_line(const char* line) {
         g_headMotion.active = false;
         g_handMotion[0].active = g_handMotion[1].active = false;
         g_orbit.active = false;
-        g.pacing.mode = PaceMode::Free;
-        g.pacing.hz = 90.0;
-        g.pacing.idleBlockMs = 0;
+        Pacing pace = pacing_read();
+        pace.mode = PaceMode::Free;
+        pace.hz = 90.0;
+        pace.idleBlockMs = 0;
         g.hazards = Hazards{};
         // Session 54: the VDXR park model resets with the script, so one .xrs
         // cannot leak its focus behaviour into the next.
@@ -584,14 +592,15 @@ void apply_line(const char* line) {
         g.captureCountdown.store(0);
         g.captureEvery.store(0);
         g.captureLayers.store(true);
-        pacing_wake();
+        pacing_configure(pace);
         return;
     }
     if (a.is(0, "status")) {
+        const Pacing pace = pacing_read();
         XRSIM_LOG("xrsim: status frame=%llu state=%s pace=%d hz=%.1f credits=%u",
                   static_cast<unsigned long long>(snapshot().index),
-                  session_state_name(current_session_state()), static_cast<int>(g.pacing.mode),
-                  g.pacing.hz, g.pacing.credits);
+                  session_state_name(current_session_state()), static_cast<int>(pace.mode),
+                  pace.hz, pace.credits);
         return;
     }
 
@@ -654,12 +663,12 @@ void write_state_json() {
     fprintf(f, "  \"focusThrottleMs\": %u,\n", g.focusThrottleMs);
     fprintf(f, "  \"layeredFrames\": %llu,\n",
             static_cast<unsigned long long>(session_layered_frames()));
+    const Pacing pace = pacing_read();
     fprintf(f, "  \"paceMode\": \"%s\",\n",
-            g.pacing.mode == PaceMode::Step ? "step"
-                                            : (g.pacing.mode == PaceMode::Turbo ? "turbo" : "free"));
-    fprintf(f, "  \"refreshHz\": %.2f,\n", g.pacing.hz);
-    fprintf(f, "  \"stepsPending\": %u,\n", g.pacing.credits);
-    fprintf(f, "  \"idleBlockMs\": %u,\n", g.pacing.idleBlockMs);
+            pace.mode == PaceMode::Step ? "step" : (pace.mode == PaceMode::Turbo ? "turbo" : "free"));
+    fprintf(f, "  \"refreshHz\": %.2f,\n", pace.hz);
+    fprintf(f, "  \"stepsPending\": %u,\n", pace.credits);
+    fprintf(f, "  \"idleBlockMs\": %u,\n", pace.idleBlockMs);
     fprintf(f, "  \"eventsDropped\": %u,\n", events_dropped());
     fprintf(f, "  \"ipdMm\": %.2f,\n", r.ipdM * 1000.0f);
     fprintf(f, "  \"fovDeg\": {\"l\": %.2f, \"r\": %.2f, \"u\": %.2f, \"d\": %.2f},\n",
@@ -1090,7 +1099,7 @@ void control_write_state() {
     const uint64_t nowMs = now_ms();
     // Every frame under `pace step` (determinism needs it), rate-limited when
     // free-running, because 90 file rewrites a second is real I/O for nothing.
-    if (g.pacing.mode != PaceMode::Step && hz > 0) {
+    if (pacing_read().mode != PaceMode::Step && hz > 0) {
         const uint64_t minGap = 1000 / (hz ? hz : 1);
         if (nowMs - g_lastStateWriteMs < minGap) return;
     }

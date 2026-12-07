@@ -29,12 +29,22 @@ namespace {
 
 std::mutex g_snapMutex;
 FrameSnapshot g_snapshot;
+Rig g_committedRig;
+constexpr size_t kSnapshotHistory = 16;
+FrameSnapshot g_history[kSnapshotHistory];
+size_t g_historyCount = 0;
+size_t g_historyNext = 0;
 
 std::mutex g_paceMutex;
 std::condition_variable g_paceCv;
 uint64_t g_frameIndex = 0;
 XrTime g_nextDisplay = 0;
 bool g_paceAbort = false;
+uint64_t g_paceRevision = 0;
+uint64_t g_sessionEpoch = 0;
+bool g_hasPendingFrame = false;
+FrameSnapshot g_pendingFrame;
+FrameSnapshot g_begunFrame;
 
 // The LOCAL space origin in the sim's world frame. `recenter` moves it onto the
 // current head pose, which is what a real runtime does.
@@ -88,24 +98,33 @@ void compose_snapshot(FrameSnapshot& snap, const Rig& rig) {
         aim.q = quat_norm(quat_mul(aim.q, trim));
         snap.aimWorld[h] = aim;
     }
-    snap.state = current_session_state();
 }
 
 } // namespace
 
-const FrameSnapshot& snapshot() { return g_snapshot; }
-
-void snapshot_copy(FrameSnapshot& out) {
+FrameSnapshot snapshot() {
     std::lock_guard<std::mutex> lock(g_snapMutex);
-    out = g_snapshot;
+    return g_snapshot;
 }
 
-const Rig& committed_rig() { return g_snapshot.rig; }
+void snapshot_copy(FrameSnapshot& out) {
+    out = snapshot();
+}
+
+void snapshot_at(XrTime time, FrameSnapshot& out) {
+    std::lock_guard<std::mutex> lock(g_snapMutex);
+    for (size_t i = 0; i < g_historyCount; ++i) {
+        const auto& frame = g_history[(g_historyNext + kSnapshotHistory - 1 - i) % kSnapshotHistory];
+        if (frame.displayTime == time) { out = frame; return; }
+    }
+    out = g_snapshot;
+}
 
 // The single write of the rig, from the control channel's commit point.
 void snapshot_set_rig(const Rig& rig) {
     std::lock_guard<std::mutex> lock(g_snapMutex);
-    g_snapshot.rig = rig;
+    g_committedRig = rig;
+    if (g_historyCount == 0) compose_snapshot(g_snapshot, g_committedRig);
 }
 
 void recenter_local_space() {
@@ -144,7 +163,21 @@ void pacing_grant(uint32_t frames) {
 // an abort flag, xrWaitFrame returned SESSION_LOST, the mod tore the session
 // down, teardown called this again, and the next session died the same way at
 // birth - forever. Waking and aborting are different things.
-void pacing_wake() { g_paceCv.notify_all(); }
+Pacing pacing_read() {
+    std::lock_guard<std::mutex> lock(g_paceMutex);
+    return g.pacing;
+}
+
+void pacing_configure(Pacing config) {
+    {
+        std::lock_guard<std::mutex> lock(g_paceMutex);
+        if (config.mode != g.pacing.mode || config.hz != g.pacing.hz) g_nextDisplay = 0;
+        config.credits = g.pacing.credits;
+        g.pacing = config;
+        ++g_paceRevision;
+    }
+    g_paceCv.notify_all();
+}
 
 // Abort an in-flight wait because the session is going away. Scoped to one
 // session: cleared at create, so it can never leak into the next one.
@@ -152,14 +185,21 @@ void pacing_abort() {
     {
         std::lock_guard<std::mutex> lock(g_paceMutex);
         g_paceAbort = true;
+        g_hasPendingFrame = false;
+        g_gate.open.store(false);
     }
     g_paceCv.notify_all();
 }
 
 void pacing_reset_for_new_session() {
-    std::lock_guard<std::mutex> lock(g_paceMutex);
+    std::scoped_lock lock(g_paceMutex, g_snapMutex);
     g_paceAbort = false;
+    ++g_sessionEpoch;
     g_nextDisplay = 0;
+    g_hasPendingFrame = false;
+    g_gate.open.store(false);
+    g_historyCount = 0;
+    g_historyNext = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -180,6 +220,17 @@ static XrResult impl_WaitFrame(XrSession session, const XrFrameWaitInfo*,
         return XR_ERROR_SESSION_LOST;
     }
 
+    std::unique_lock<std::mutex> paceLock(g_paceMutex);
+    const uint64_t epoch = g_sessionEpoch;
+    const auto stopped = [&] { return g_paceAbort || g_sessionEpoch != epoch; };
+    // Keep one pending wait and one begun frame. A second wait blocks until
+    // begin consumes the pending wait, independently of end. Bound the wait
+    // when a broken client never begins the frame.
+    if (!g_paceCv.wait_for(paceLock, std::chrono::seconds(1),
+                          [&] { return !g_hasPendingFrame || stopped(); }))
+        return XR_ERROR_RUNTIME_FAILURE;
+    if (stopped()) return XR_ERROR_SESSION_LOST;
+
     // `idle on <ms>` stands in for a headset that has gone to sleep. Bounded by
     // idleMaxMs, because an unbounded stall on the present thread wedged this
     // project's game twice in the field and a test tool must not be able to
@@ -187,91 +238,78 @@ static XrResult impl_WaitFrame(XrSession session, const XrFrameWaitInfo*,
     if (g.pacing.idleBlockMs > 0) {
         const uint32_t ms = (g.pacing.idleBlockMs > g.pacing.idleMaxMs) ? g.pacing.idleMaxMs
                                                                        : g.pacing.idleBlockMs;
-        std::unique_lock<std::mutex> lock(g_paceMutex);
-        g_paceCv.wait_for(lock, std::chrono::milliseconds(ms), [] { return g_paceAbort; });
+        g_paceCv.wait_for(paceLock, std::chrono::milliseconds(ms), stopped);
     }
-
-    const XrDuration period = period_ns();
-
-    switch (g.pacing.mode) {
-    case PaceMode::Turbo:
-        break;
-    case PaceMode::Step: {
-        std::unique_lock<std::mutex> lock(g_paceMutex);
-        if (g.pacing.credits == 0) {
-            const uint32_t timeout = g.pacing.starveMs ? g.pacing.starveMs : kStepStarveMsDefault;
-            const bool got = g_paceCv.wait_for(lock, std::chrono::milliseconds(timeout),
-                                               [] { return g.pacing.credits > 0 || g_paceAbort; });
-            if (!got && !g_paceAbort) {
-                if (g.pacing.starveAdvance) {
-                    // The walk-away guarantee. An agent that stops sending steps
-                    // leaves a slow game, never a hung one.
+    XrDuration period = 0;
+    XrTime targetTime = 0;
+    for (;;) {
+        if (stopped()) return XR_ERROR_SESSION_LOST;
+        period = period_ns();
+        const auto revision = g_paceRevision;
+        const auto changed = [&] { return stopped() || g_paceRevision != revision; };
+        if (g.pacing.mode == PaceMode::Step) {
+            if (g.pacing.credits == 0) {
+                const uint32_t timeout = g.pacing.starveMs ? g.pacing.starveMs : kStepStarveMsDefault;
+                const bool got = g_paceCv.wait_for(paceLock, std::chrono::milliseconds(timeout),
+                                                   [&] { return g.pacing.credits > 0 || changed(); });
+                if (changed()) continue;
+                if (!got) {
+                    if (!g.pacing.starveAdvance) return XR_ERROR_SESSION_LOST;
                     XRSIM_LOG("xrsim: STEP starved for %u ms - granting one frame "
                               "(step onstarve hold to disable)", timeout);
                     g.pacing.credits = 1;
-                } else {
-                    return XR_ERROR_SESSION_LOST;
                 }
             }
-        }
-        // Do NOT clear the flag here: it is cleared at session create, so every
-        // waiter parked on this gate exits rather than only the first one.
-        if (g_paceAbort) return XR_ERROR_SESSION_LOST;
-        if (g.pacing.credits > 0) --g.pacing.credits;
-        break;
-    }
-    case PaceMode::Free:
-    default: {
-        const XrTime now = now_xr_time();
-        if (g_nextDisplay == 0 || g_nextDisplay < now - 10 * period) {
-            g_nextDisplay = now + period; // first frame, or we fell far behind
-        } else {
+            --g.pacing.credits;
+        } else if (g.pacing.mode == PaceMode::Free) {
+            const XrTime now = now_xr_time();
             const XrTime waitNs = g_nextDisplay - now;
-            // Never trust a wait longer than a second. The pacing target can
-            // only ever be one period ahead, so a huge waitNs means the clock
-            // misbehaved (the session-38 overflow sawtooth wedged the mod's
-            // pace thread here for good). A test tool must not be able to hang
-            // its host: resync and carry on instead of blocking.
-            if (waitNs > 1000000000LL) {
-                XRSIM_LOG("xrsim: free-mode wait computed %lld ms - clock anomaly, "
-                          "resyncing the pace target instead of blocking",
-                          static_cast<long long>(waitNs / 1000000));
+            // Resync after a long pause or a clock anomaly.
+            if (g_nextDisplay == 0 || waitNs < -10 * period || waitNs > 1000000000LL) {
                 g_nextDisplay = now + period;
-            } else if (waitNs > 0) {
-                std::unique_lock<std::mutex> lock(g_paceMutex);
-                g_paceCv.wait_for(lock, std::chrono::nanoseconds(waitNs),
-                                  [] { return g_paceAbort; });
-                g_nextDisplay += period;
             } else {
+                if (waitNs > 0 &&
+                    g_paceCv.wait_for(paceLock, std::chrono::nanoseconds(waitNs), changed))
+                    continue;
                 g_nextDisplay += period;
             }
         }
+        targetTime = g.pacing.mode == PaceMode::Free ? g_nextDisplay : now_xr_time() + period;
         break;
     }
-    }
+    paceLock.unlock();
 
     // THE COMMIT POINT. Everything the agent staged since the last frame lands
     // here, atomically, so a multi-line command file (head pose + trigger + step)
     // is one instantaneous rig change that never tears across a frame.
     control_apply_pending();
-
+    const auto sessionState = current_session_state();
+    const bool shouldRender = session_should_render();
+    paceLock.lock();
+    if (stopped()) return XR_ERROR_SESSION_LOST;
     {
         std::lock_guard<std::mutex> lock(g_snapMutex);
         g_snapshot.index = ++g_frameIndex;
-        g_snapshot.displayTime = (g.pacing.mode == PaceMode::Free && g_nextDisplay != 0)
-                                     ? g_nextDisplay
-                                     : now_xr_time() + period;
+        g_snapshot.displayTime = (targetTime > g_snapshot.displayTime) ? targetTime
+                                                                      : g_snapshot.displayTime + 1;
         g_snapshot.displayPeriod = period;
-        compose_snapshot(g_snapshot, g_snapshot.rig);
+        g_snapshot.state = sessionState;
+        compose_snapshot(g_snapshot, g_committedRig);
+        g_history[g_historyNext] = g_snapshot;
+        g_historyNext = (g_historyNext + 1) % kSnapshotHistory;
+        if (g_historyCount < kSnapshotHistory) ++g_historyCount;
+        g_pendingFrame = g_snapshot;
+        g_hasPendingFrame = true;
         state->type = XR_TYPE_FRAME_STATE;
         state->predictedDisplayTime = g_snapshot.displayTime;
         state->predictedDisplayPeriod = period;
         // Session 54: `focus norender on` models VDXR's measured behaviour -
         // shouldRender held FALSE for the whole not-FOCUSED episode.
-        state->shouldRender = session_should_render() ? XR_TRUE : XR_FALSE;
+        state->shouldRender = shouldRender ? XR_TRUE : XR_FALSE;
     }
 
     g_gate.waited.fetch_add(1);
+    paceLock.unlock();
     control_write_state();
     return XR_SUCCESS;
 }
@@ -283,11 +321,18 @@ static XrResult impl_BeginFrame(XrSession session, const XrFrameBeginInfo*) noex
         --g.hazards.beginFail;
         return XR_ERROR_SESSION_LOST;
     }
-    g_gate.begun.fetch_add(1);
-    // XR_FRAME_DISCARDED is a SUCCESS-class code, so the mod's XR_FAILED check
-    // passes and it carries on - which is the correct behaviour for a second
-    // begin against one wait.
-    if (g_gate.open.exchange(true)) {
+    bool discarded;
+    {
+        std::lock_guard<std::mutex> lock(g_paceMutex);
+        if (g_paceAbort) return XR_ERROR_SESSION_LOST;
+        if (!g_hasPendingFrame) return XR_ERROR_CALL_ORDER_INVALID;
+        g_begunFrame = g_pendingFrame;
+        g_hasPendingFrame = false;
+        discarded = g_gate.open.exchange(true);
+        g_gate.begun.fetch_add(1);
+    }
+    g_paceCv.notify_all();
+    if (discarded) {
         g_gate.discarded.fetch_add(1);
         return XR_FRAME_DISCARDED;
     }
@@ -298,9 +343,15 @@ static XrResult impl_BeginFrame(XrSession session, const XrFrameBeginInfo*) noex
 // xrEndFrame - deep copy, then composite
 // ---------------------------------------------------------------------------
 
-static XrResult validate_subimage(const XrSwapchainSubImage& sub) noexcept {
+static XrResult validate_subimage(const XrSwapchainSubImage& sub, bool depth = false) noexcept {
     const SimSwapchain* sc = swapchain_get(sub.swapchain);
-    if (!sc || sub.imageArrayIndex >= sc->arraySize) return XR_ERROR_LAYER_INVALID;
+    if (!sc || sub.imageArrayIndex >= sc->arraySize || !sc->everReleased || sc->depth != depth)
+        return XR_ERROR_LAYER_INVALID;
+    const auto& r = sub.imageRect;
+    if (r.offset.x < 0 || r.offset.y < 0 || r.extent.width <= 0 || r.extent.height <= 0 ||
+        int64_t(r.offset.x) + r.extent.width > sc->width ||
+        int64_t(r.offset.y) + r.extent.height > sc->height)
+        return XR_ERROR_SWAPCHAIN_RECT_INVALID;
     return XR_SUCCESS;
 }
 
@@ -312,11 +363,18 @@ static XrResult impl_EndFrame(XrSession session, const XrFrameEndInfo* info) noe
         --g.hazards.endFail;
         return XR_ERROR_SESSION_LOST;
     }
-    if (!g_gate.open.exchange(false)) {
-        g_gate.outOfOrder.fetch_add(1);
-        return XR_ERROR_CALL_ORDER_INVALID;
+    FrameSnapshot begun;
+    {
+        std::lock_guard<std::mutex> lock(g_paceMutex);
+        if (g_paceAbort) return XR_ERROR_SESSION_LOST;
+        if (!g_gate.open.exchange(false)) {
+            g_gate.outOfOrder.fetch_add(1);
+            return XR_ERROR_CALL_ORDER_INVALID;
+        }
+        begun = g_begunFrame;
     }
     if (info->layerCount > kMaxLayers) return XR_ERROR_LAYER_LIMIT_EXCEEDED;
+    if (info->layerCount && !info->layers) return XR_ERROR_VALIDATION_FAILURE;
 
     // Session 54: `focus throttle <ms>` - while the session is not FOCUSED the
     // runtime blocks xrEndFrame, exactly as VDXR was measured doing (~87 ms per
@@ -337,7 +395,7 @@ static XrResult impl_EndFrame(XrSession session, const XrFrameEndInfo* info) noe
     sub.displayTime = info->displayTime;
     sub.blend = info->environmentBlendMode;
     sub.layerCount = 0;
-    snapshot_copy(sub.snap);
+    sub.snap = begun;
 
     for (uint32_t i = 0; i < info->layerCount; ++i) {
         const XrCompositionLayerBaseHeader* base = info->layers[i];
@@ -350,12 +408,30 @@ static XrResult impl_EndFrame(XrSession session, const XrFrameEndInfo* info) noe
 
         if (base->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
             const auto* p = reinterpret_cast<const XrCompositionLayerProjection*>(base);
-            dst.viewCount = (p->viewCount > 2) ? 2 : p->viewCount;
+            if (p->viewCount != 2 || !p->views) return XR_ERROR_LAYER_INVALID;
+            dst.viewCount = p->viewCount;
+            uint32_t depthCount = 0;
             for (uint32_t v = 0; v < dst.viewCount; ++v) {
                 const XrResult valid = validate_subimage(p->views[v].subImage);
                 if (XR_FAILED(valid)) return valid;
                 dst.views[v] = p->views[v];
+                dst.views[v].next = nullptr;
+                for (auto* chain = static_cast<const XrBaseInStructure*>(p->views[v].next);
+                     chain; chain = chain->next) {
+                    if (chain->type != XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR) continue;
+                    const auto& d = *reinterpret_cast<const XrCompositionLayerDepthInfoKHR*>(chain);
+                    if (!g.depthEnabled || dst.depth[v].type != XR_TYPE_UNKNOWN ||
+                        !(d.minDepth >= 0 && d.maxDepth <= 1 && d.minDepth < d.maxDepth) ||
+                        !(d.nearZ > 0 && d.farZ > 0 && d.nearZ != d.farZ))
+                        return XR_ERROR_LAYER_INVALID;
+                    const XrResult depthValid = validate_subimage(d.subImage, true);
+                    if (XR_FAILED(depthValid)) return depthValid;
+                    dst.depth[v] = d;
+                    dst.depth[v].next = nullptr;
+                    ++depthCount;
+                }
             }
+            if (depthCount != 0 && depthCount != dst.viewCount) return XR_ERROR_LAYER_INVALID;
         } else if (base->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
             const auto* q = reinterpret_cast<const XrCompositionLayerQuad*>(base);
             const XrResult valid = validate_subimage(q->subImage);
@@ -418,7 +494,7 @@ static XrResult impl_LocateViews(XrSession session, const XrViewLocateInfo* info
     if (!base) return XR_ERROR_HANDLE_INVALID;
 
     FrameSnapshot snap;
-    snapshot_copy(snap);
+    snapshot_at(info->displayTime, snap);
 
     Pose basePose;
     bool baseTracked = true;

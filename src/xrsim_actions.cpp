@@ -22,7 +22,6 @@ bool g_attached = false;
 XrPath g_profileTouch = XR_NULL_PATH;
 XrPath g_profileSimple = XR_NULL_PATH;
 bool g_useSimpleProfile = false;
-uint64_t g_lastSyncFrame = 0;
 // Bumped per xrSuggestInteractionProfileBindings call, so an action can tell
 // its first binding in a call from a later one.
 uint32_t g_suggestGen = 0;
@@ -540,7 +539,6 @@ static XrResult impl_SyncActions(XrSession session, const XrActionsSyncInfo* inf
     if (!session_is_running()) return XR_ERROR_SESSION_NOT_RUNNING;
 
     const FrameSnapshot snap = snapshot();
-    g_lastSyncFrame = snap.index;
 
     // XR_SESSION_NOT_FOCUSED is a SUCCESS-class code (8). The mod checks for it
     // BEFORE its XR_FAILED test and treats it as success, publishing a zeroed
@@ -549,7 +547,11 @@ static XrResult impl_SyncActions(XrSession session, const XrActionsSyncInfo* inf
     // the whole point.
     if (current_session_state() != XR_SESSION_STATE_FOCUSED) return XR_SESSION_NOT_FOCUSED;
 
-    bool activeSets[kMaxActionSets]{};
+    struct ActiveSet {
+        bool all = false;
+        XrPath hands[2]{};
+    };
+    ActiveSet activeSets[kMaxActionSets]{};
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         for (uint32_t i = 0; i < info->countActiveActionSets; ++i) {
@@ -561,13 +563,36 @@ static XrResult impl_SyncActions(XrSession session, const XrActionsSyncInfo* inf
                 || g_sets[setIndex].gen != handle_gen(handle))
                 return XR_ERROR_HANDLE_INVALID;
             if (!g_sets[setIndex].attached) return XR_ERROR_ACTIONSET_NOT_ATTACHED;
-            activeSets[setIndex] = true;
+            const XrPath subaction = info->activeActionSets[i].subactionPath;
+            auto& active = activeSets[setIndex];
+            if (subaction == XR_NULL_PATH) {
+                active.all = true;
+                continue;
+            }
+            const char* path = path_str(subaction);
+            if (!*path) return XR_ERROR_PATH_INVALID;
+            const int hand = strcmp(path, "/user/hand/left") == 0 ? 0 :
+                             strcmp(path, "/user/hand/right") == 0 ? 1 : -1;
+            bool declared = false;
+            for (const SimAction& action : g_actions) {
+                if (!action.used || action.setIndex != setIndex) continue;
+                for (uint32_t k = 0; k < action.subactionCount; ++k)
+                    declared |= action.subactionPaths[k] == subaction;
+            }
+            if (!declared) return XR_ERROR_PATH_UNSUPPORTED;
+            if (hand >= 0) active.hands[hand] = subaction;
         }
 
         const Rig& rig = snap.rig;
         for (SimAction& action : g_actions) {
             if (!action.used) continue;
-            const bool setActive = activeSets[action.setIndex];
+            const auto& set = activeSets[action.setIndex];
+            bool handActive[2] = {set.all, set.all};
+            for (uint32_t k = 0; k < action.subactionCount; ++k) {
+                for (int hand = 0; hand < 2; ++hand)
+                    handActive[hand] |= set.hands[hand] != XR_NULL_PATH &&
+                                        set.hands[hand] == action.subactionPaths[k];
+            }
 
             for (int laneIndex = 0; laneIndex < kLaneCount; ++laneIndex) {
                 SimActionLane& lane = action.lane[laneIndex];
@@ -583,7 +608,9 @@ static XrResult impl_SyncActions(XrSession session, const XrActionsSyncInfo* inf
                 for (uint32_t b = 0; b < action.bindingCount; ++b) {
                     const SimBinding& bind = action.bindings[b];
                     if (laneIndex != kLaneAny && bind.hand != laneIndex) continue;
-                    const bool bindActive = setActive && bind.control != VC_NONE
+                    const bool bindActive = (bind.hand >= 0 && bind.hand < 2
+                                                 ? handActive[bind.hand] : set.all)
+                        && bind.control != VC_NONE
                         && (!control_is_pose(bind.control) || rig.handValid[bind.hand == 1 ? 1 : 0]);
                     if (!bindActive) continue;
                     active = true;

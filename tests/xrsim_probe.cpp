@@ -27,6 +27,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <future>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -35,6 +37,7 @@ namespace {
 
 struct Api {
     HMODULE runtime = nullptr;
+    HMODULE layer = nullptr;
     PFN_xrGetInstanceProcAddr gipa = nullptr;
     XrInstance instance = XR_NULL_HANDLE;
 
@@ -45,6 +48,12 @@ struct Api {
         return reinterpret_cast<T>(fn);
     }
 };
+
+PFN_xrCreateInstance runtimeCreateInstance;
+XrResult XRAPI_CALL create_under_layer(const XrInstanceCreateInfo* info,
+                                      const XrApiLayerCreateInfo*, XrInstance* instance) {
+    return runtimeCreateInstance(info, instance);
+}
 
 struct Graphics {
     std::string name;
@@ -491,11 +500,48 @@ XrResult advance_empty_frame(const Api& api, XrSession session) {
     return api.get<PFN_xrEndFrame>("xrEndFrame")(session, &endInfo);
 }
 
+bool check_frame_pacing(const Api& api, XrSession session) {
+    using namespace std::chrono_literals;
+    const auto wait = api.get<PFN_xrWaitFrame>("xrWaitFrame");
+    const auto begin = api.get<PFN_xrBeginFrame>("xrBeginFrame");
+    const auto end = api.get<PFN_xrEndFrame>("xrEndFrame");
+    const auto end_at = [&](XrTime time) {
+        XrFrameEndInfo info{XR_TYPE_FRAME_END_INFO};
+        info.displayTime = time;
+        info.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        return end(session, &info);
+    };
+    if (begin(session, nullptr) != XR_ERROR_CALL_ORDER_INVALID ||
+        end_at(1) != XR_ERROR_CALL_ORDER_INVALID) return false;
+    XrFrameState first{XR_TYPE_FRAME_STATE}, second{XR_TYPE_FRAME_STATE};
+    if (wait(session, nullptr, &first) != XR_SUCCESS) return false;
+    auto next = std::async(std::launch::async, [&] { return wait(session, nullptr, &second); });
+    const bool blocked = next.wait_for(100ms) == std::future_status::timeout;
+    if (begin(session, nullptr) != XR_SUCCESS) return false;
+    if (next.wait_for(750ms) != std::future_status::ready || next.get() != XR_SUCCESS || !blocked)
+        return false;
+    if (second.predictedDisplayTime <= first.predictedDisplayTime ||
+        begin(session, nullptr) != XR_FRAME_DISCARDED ||
+        begin(session, nullptr) != XR_ERROR_CALL_ORDER_INVALID ||
+        end_at(second.predictedDisplayTime) != XR_SUCCESS) return false;
+
+    if (!send_control_command("pace timeout 4000\npace onstarve hold\npace step")) return false;
+    auto step = std::async(std::launch::async, [&] { return wait(session, nullptr, &second); });
+    const bool parked = step.wait_for(100ms) == std::future_status::timeout;
+    if (!send_control_command("step off")) return false;
+    if (step.wait_for(750ms) != std::future_status::ready || step.get() != XR_SUCCESS || !parked)
+        return false;
+    return begin(session, nullptr) == XR_SUCCESS && end_at(second.predictedDisplayTime) == XR_SUCCESS &&
+           send_control_command("pace timeout 30000\npace onstarve advance");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::fprintf(stderr, "usage: xrsim_probe <xrsim.dll> <headless|d3d9|d3d10|d3d11|d3d12|opengl|vulkan>\n");
+    const bool captureProbe = argc == 5 && std::strcmp(argv[2], "d3d11") == 0 &&
+                              (std::strcmp(argv[4], "mono") == 0 || std::strcmp(argv[4], "distinct") == 0);
+    if (argc != 3 && !captureProbe) {
+        std::fprintf(stderr, "usage: xrsim_probe <xrsim.dll> <backend> [<xrtape_layer.dll> <mono|distinct> (D3D11 only)]\n");
         return 2;
     }
 
@@ -535,9 +581,41 @@ int main(int argc, char** argv) {
     strcpy_s(ici.applicationInfo.applicationName, "xrsim_probe");
     strcpy_s(ici.applicationInfo.engineName, "direct-runtime-test");
     ici.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 34);
-    ici.enabledExtensionCount = 1;
-    ici.enabledExtensionNames = &graphics.extension;
-    xr = createInstance(&ici, &api.instance);
+    const char* extensions[] = {graphics.extension, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME};
+    ici.enabledExtensionCount = graphics.name == "d3d11" ? 2 : 1;
+    ici.enabledExtensionNames = extensions;
+    if (captureProbe) {
+        api.layer = LoadLibraryA(argv[3]);
+        if (!api.layer) return fail("LoadLibrary xr-tape");
+        const auto negotiateLayer = reinterpret_cast<PFN_xrNegotiateLoaderApiLayerInterface>(
+            GetProcAddress(api.layer, "xrNegotiateLoaderApiLayerInterface"));
+        if (!negotiateLayer) return fail("resolve xr-tape negotiation");
+        XrNegotiateApiLayerRequest layerRequest{};
+        layerRequest.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_REQUEST;
+        layerRequest.structVersion = XR_API_LAYER_INFO_STRUCT_VERSION;
+        layerRequest.structSize = sizeof(layerRequest);
+        const char* layerName = "XR_APILAYER_XRTAPE_recorder";
+        xr = negotiateLayer(&loader, layerName, &layerRequest);
+        if (XR_FAILED(xr) || !layerRequest.createApiLayerInstance || !layerRequest.getInstanceProcAddr)
+            return fail("xr-tape negotiation", xr);
+        runtimeCreateInstance = createInstance;
+        XrApiLayerNextInfo next{};
+        next.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO;
+        next.structVersion = XR_API_LAYER_NEXT_INFO_STRUCT_VERSION;
+        next.structSize = sizeof(next);
+        strcpy_s(next.layerName, layerName);
+        next.nextGetInstanceProcAddr = api.gipa;
+        next.nextCreateApiLayerInstance = create_under_layer;
+        XrApiLayerCreateInfo layerInfo{};
+        layerInfo.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_CREATE_INFO;
+        layerInfo.structVersion = XR_API_LAYER_CREATE_INFO_STRUCT_VERSION;
+        layerInfo.structSize = sizeof(layerInfo);
+        layerInfo.nextInfo = &next;
+        xr = layerRequest.createApiLayerInstance(&ici, &layerInfo, &api.instance);
+        api.gipa = layerRequest.getInstanceProcAddr;
+    } else {
+        xr = createInstance(&ici, &api.instance);
+    }
     if (XR_FAILED(xr)) return fail("xrCreateInstance", xr);
 
     const auto getSystem = api.get<PFN_xrGetSystem>("xrGetSystem");
@@ -633,7 +711,10 @@ int main(int argc, char** argv) {
         session, &attachInfo);
     if (XR_FAILED(xr)) return fail("xrAttachSessionActionSets", xr);
 
-    XrSwapchain swapchain = XR_NULL_HANDLE;
+    XrSwapchain eyes[2]{};
+    XrSwapchain depth = XR_NULL_HANDLE;
+    uint32_t arraySize = 1;
+    XrSpace space = XR_NULL_HANDLE;
     if (graphics.name != "headless") {
         const auto enumFormats = api.get<PFN_xrEnumerateSwapchainFormats>("xrEnumerateSwapchainFormats");
         uint32_t formatCount = 0;
@@ -653,14 +734,29 @@ int main(int argc, char** argv) {
         // D3D9 and legacy OpenGL use one swapchain per eye instead.
         ci.arraySize = (graphics.name == "d3d10" || graphics.name == "d3d11" ||
                         graphics.name == "d3d12" || graphics.name == "vulkan") ? 2u : 1u;
+        arraySize = ci.arraySize;
         ci.mipCount = 1;
-        xr = api.get<PFN_xrCreateSwapchain>("xrCreateSwapchain")(session, &ci, &swapchain);
-        if (XR_FAILED(xr)) return fail("xrCreateSwapchain", xr);
-        uint32_t imageCount = 0;
-        xr = api.get<PFN_xrEnumerateSwapchainImages>("xrEnumerateSwapchainImages")(
-            swapchain, 0, &imageCount, nullptr);
-        if (XR_FAILED(xr) || imageCount != 3 || !enumerate_images(api, swapchain, graphics, imageCount))
-            return fail("enumerate swapchain images", xr);
+        for (uint32_t eye = 0; eye < (arraySize == 2 ? 1u : 2u); ++eye) {
+            xr = api.get<PFN_xrCreateSwapchain>("xrCreateSwapchain")(session, &ci, &eyes[eye]);
+            if (XR_FAILED(xr)) return fail("xrCreateSwapchain", xr);
+            uint32_t imageCount = 0;
+            xr = api.get<PFN_xrEnumerateSwapchainImages>("xrEnumerateSwapchainImages")(
+                eyes[eye], 0, &imageCount, nullptr);
+            if (XR_FAILED(xr) || imageCount != 3 || !enumerate_images(api, eyes[eye], graphics, imageCount))
+                return fail("enumerate swapchain images", xr);
+        }
+        if (arraySize == 2) eyes[1] = eyes[0];
+        if (graphics.name == "d3d11") {
+            ci.format = DXGI_FORMAT_D32_FLOAT;
+            ci.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            xr = api.get<PFN_xrCreateSwapchain>("xrCreateSwapchain")(session, &ci, &depth);
+            if (XR_FAILED(xr)) return fail("create depth swapchain", xr);
+        }
+        XrReferenceSpaceCreateInfo ref{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+        ref.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+        ref.poseInReferenceSpace.orientation.w = 1.0f;
+        xr = api.get<PFN_xrCreateReferenceSpace>("xrCreateReferenceSpace")(session, &ref, &space);
+        if (XR_FAILED(xr)) return fail("xrCreateReferenceSpace", xr);
     }
 
     const auto poll = api.get<PFN_xrPollEvent>("xrPollEvent");
@@ -682,34 +778,164 @@ int main(int argc, char** argv) {
     begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     xr = api.get<PFN_xrBeginSession>("xrBeginSession")(session, &begin);
     if (XR_FAILED(xr)) return fail("xrBeginSession", xr);
+    if (!captureProbe && !check_frame_pacing(api, session)) return fail("frame order or step wake");
 
-    for (int frame = 0; frame < 3; ++frame) {
+    const auto acquire = api.get<PFN_xrAcquireSwapchainImage>("xrAcquireSwapchainImage");
+    const auto waitImage = api.get<PFN_xrWaitSwapchainImage>("xrWaitSwapchainImage");
+    const auto release = api.get<PFN_xrReleaseSwapchainImage>("xrReleaseSwapchainImage");
+    const auto endFrame = api.get<PFN_xrEndFrame>("xrEndFrame");
+    std::vector<XrSwapchainImageD3D11KHR> captureImages;
+    if (captureProbe) {
+        captureImages.assign(3, {XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
+        uint32_t imageCount = 0;
+        xr = api.get<PFN_xrEnumerateSwapchainImages>("xrEnumerateSwapchainImages")(
+            eyes[0], static_cast<uint32_t>(captureImages.size()), &imageCount,
+            reinterpret_cast<XrSwapchainImageBaseHeader*>(captureImages.data()));
+        if (XR_FAILED(xr) || imageCount != captureImages.size()) return fail("get capture textures", xr);
+    }
+    const int frameCount = space ? (depth ? 7 : 5) : 3;
+    XrFrameState prefetched{XR_TYPE_FRAME_STATE};
+    for (int frame = 0; frame < frameCount; ++frame) {
         XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
         XrFrameState state{XR_TYPE_FRAME_STATE};
-        xr = api.get<PFN_xrWaitFrame>("xrWaitFrame")(session, &wi, &state);
+        if (prefetched.predictedDisplayTime) {
+            state = prefetched;
+            prefetched = XrFrameState{XR_TYPE_FRAME_STATE};
+            xr = XR_SUCCESS;
+        } else {
+            xr = api.get<PFN_xrWaitFrame>("xrWaitFrame")(session, &wi, &state);
+        }
         if (XR_FAILED(xr)) return fail("xrWaitFrame", xr);
         XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
         xr = api.get<PFN_xrBeginFrame>("xrBeginFrame")(session, &bi);
         if (XR_FAILED(xr)) return fail("xrBeginFrame", xr);
-        if (swapchain != XR_NULL_HANDLE) {
-            uint32_t index = 0;
-            XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-            xr = api.get<PFN_xrAcquireSwapchainImage>("xrAcquireSwapchainImage")(swapchain, &ai, &index);
-            if (XR_FAILED(xr)) return fail("xrAcquireSwapchainImage", xr);
-            XrSwapchainImageWaitInfo swi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-            swi.timeout = 1000000000;
-            xr = api.get<PFN_xrWaitSwapchainImage>("xrWaitSwapchainImage")(swapchain, &swi);
-            if (XR_FAILED(xr)) return fail("xrWaitSwapchainImage", xr);
-            XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            xr = api.get<PFN_xrReleaseSwapchainImage>("xrReleaseSwapchainImage")(swapchain, &ri);
-            if (XR_FAILED(xr)) return fail("xrReleaseSwapchainImage", xr);
-        }
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
         ei.displayTime = state.predictedDisplayTime;
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        xr = api.get<PFN_xrEndFrame>("xrEndFrame")(session, &ei);
-        if (XR_FAILED(xr)) return fail("xrEndFrame", xr);
+        XrResult expected = XR_SUCCESS;
+        XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        XrCompositionLayerProjectionView views[2] = {
+            {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+        XrCompositionLayerDepthInfoKHR depths[2] = {
+            {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}, {XR_TYPE_COMPOSITION_LAYER_DEPTH_INFO_KHR}};
+        XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+        const XrCompositionLayerBaseHeader* layers[] = {
+            reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer),
+            reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad)};
+        if (space) {
+            XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
+            locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+            locate.displayTime = state.predictedDisplayTime;
+            locate.space = space;
+            XrViewState viewState{XR_TYPE_VIEW_STATE};
+            XrView located[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+            uint32_t count = 0;
+            xr = api.get<PFN_xrLocateViews>("xrLocateViews")(session, &locate, &viewState, 2, &count, located);
+            if (XR_FAILED(xr) || count != 2) return fail("locate stereo views", xr);
+            if (frame == 2) {
+                const char* command = captureProbe
+                    ? "head pos 0.5 1.6 0\ncapture size 64 64\nshot pipelined-frame"
+                    : "head pos 0.5 1.6 0";
+                if (!send_control_command(command)) return fail("stage next-frame pose");
+                xr = api.get<PFN_xrWaitFrame>("xrWaitFrame")(session, &wi, &prefetched);
+                if (XR_FAILED(xr)) return fail("pipeline next wait", xr);
+                XrView old[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+                xr = api.get<PFN_xrLocateViews>("xrLocateViews")(session, &locate, &viewState, 2, &count, old);
+                if (XR_FAILED(xr) || count != 2 || old[0].pose.position.x != located[0].pose.position.x)
+                    return fail("pipelined wait changed the preceding frame's pose", xr);
+                locate.displayTime = prefetched.predictedDisplayTime;
+                XrView newer[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+                xr = api.get<PFN_xrLocateViews>("xrLocateViews")(session, &locate, &viewState, 2, &count, newer);
+                if (XR_FAILED(xr) || count != 2 ||
+                    std::fabs(newer[0].pose.position.x - located[0].pose.position.x - 0.5f) > 1e-5f)
+                    return fail("next-frame pose did not change", xr);
+            }
+            for (uint32_t eye = 0; eye < 2; ++eye) {
+                views[eye].pose = located[eye].pose;
+                views[eye].fov = located[eye].fov;
+                views[eye].subImage = {eyes[eye], {{0, 0}, {64, 64}}, arraySize == 2 ? eye : 0u};
+            }
+            layer.space = space;
+            layer.viewCount = 2;
+            layer.views = views;
+            ei.layerCount = 1;
+            ei.layers = layers;
+            if (frame == 0) {
+                expected = XR_ERROR_LAYER_INVALID;   // Neither eye has a released image.
+            } else {
+                const XrSwapchain chains[] = {eyes[0], arraySize == 1 ? eyes[1] : XR_NULL_HANDLE, depth};
+                for (XrSwapchain chain : chains) {
+                    if (!chain) continue;
+                    uint32_t index = 0;
+                    xr = acquire(chain, nullptr, &index);
+                    if (XR_FAILED(xr)) return fail("acquire stereo image", xr);
+                    if (frame == 1 && release(chain, nullptr) != XR_ERROR_CALL_ORDER_INVALID)
+                        return fail("release before wait was accepted");
+                    XrSwapchainImageWaitInfo wiImage{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+                    wiImage.timeout = 1000000000;
+                    xr = waitImage(chain, &wiImage);
+                    if (XR_FAILED(xr)) return fail("wait stereo image", xr);
+                    if (captureProbe && chain == eyes[0]) {
+                        ID3D11DeviceContext* context = nullptr;
+                        graphics.d3d11->GetImmediateContext(&context);
+                        for (UINT eye = 0; eye < 2; ++eye) {
+                            D3D11_RENDER_TARGET_VIEW_DESC desc{};
+                            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                            desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+                            desc.Texture2DArray.FirstArraySlice = eye;
+                            desc.Texture2DArray.ArraySize = 1;
+                            ID3D11RenderTargetView* target = nullptr;
+                            const HRESULT hr = graphics.d3d11->CreateRenderTargetView(
+                                captureImages[index].texture, &desc, &target);
+                            if (FAILED(hr)) { context->Release(); return fail("create eye RTV"); }
+                            const bool blue = eye == 1 && std::strcmp(argv[4], "distinct") == 0;
+                            const float rgba[] = {blue ? 0.0f : 1.0f, 0.0f, blue ? 1.0f : 0.0f, 1.0f};
+                            context->ClearRenderTargetView(target, rgba);
+                            target->Release();
+                        }
+                        context->Release();
+                    }
+                    xr = release(chain, nullptr);
+                    if (XR_FAILED(xr)) return fail("release stereo image", xr);
+                }
+                if (frame == 1) {
+                    views[1].subImage.imageRect.offset.x = 1;
+                    expected = XR_ERROR_SWAPCHAIN_RECT_INVALID;
+                }
+                if (captureProbe && frame >= 2) {
+                    for (auto& view : views) view.subImage.imageRect = {{3, 5}, {31, 29}};
+                    quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                    quad.eyeVisibility = XR_EYE_VISIBILITY_RIGHT;
+                    quad.space = space;
+                    quad.pose.orientation.w = 1.0f;
+                    quad.pose.position.z = -2.0f;
+                    quad.size = {0.5f, 0.25f};
+                    quad.subImage = views[1].subImage;
+                    ei.layerCount = 2;
+                }
+                if (depth && frame >= 3) {
+                    for (uint32_t eye = 0; eye < 2; ++eye) {
+                        depths[eye].subImage = views[eye].subImage;
+                        depths[eye].subImage.swapchain = depth;
+                        depths[eye].maxDepth = 1.0f;
+                        depths[eye].nearZ = 0.1f;
+                        depths[eye].farZ = std::numeric_limits<float>::infinity();
+                        views[eye].next = &depths[eye];
+                    }
+                    if (frame == 3) {
+                        views[1].next = nullptr;
+                        expected = XR_ERROR_LAYER_INVALID;
+                    } else if (frame == 4) {
+                        depths[1].minDepth = 1.0f;
+                        expected = XR_ERROR_LAYER_INVALID;
+                    }
+                }
+            }
+        }
+        xr = endFrame(session, &ei);
+        if (xr != expected) return fail("xrEndFrame did not return expected stereo validation result", xr);
     }
+    if (space && !send_control_command("head pos 0 1.6 0")) return fail("restore head pose");
 
     XrActiveActionSet activeSet{actionSet, XR_NULL_PATH};
     XrActionsSyncInfo syncInfo{XR_TYPE_ACTIONS_SYNC_INFO};
@@ -826,6 +1052,25 @@ int main(int argc, char** argv) {
     XrActionStateFloat undeclared{};
     if (readSqueeze(userHead, undeclared) != XR_ERROR_PATH_UNSUPPORTED)
         return fail("an undeclared subaction path was not rejected");
+    XrActiveActionSet scoped[] = {{actionSet, leftHand}, {actionSet, rightHand}};
+    XrActionsSyncInfo scopedSync{XR_TYPE_ACTIONS_SYNC_INFO};
+    scopedSync.activeActionSets = scoped;
+    scopedSync.countActiveActionSets = 1;
+    XrActionStateFloat l{}, r{}, any{};
+    if (syncActions(session, &scopedSync) != XR_SUCCESS ||
+        XR_FAILED(readSqueeze(leftHand, l)) || XR_FAILED(readSqueeze(rightHand, r)) ||
+        XR_FAILED(readSqueeze(XR_NULL_PATH, any)) || !l.isActive || r.isActive ||
+        r.currentState != 0 || !any.isActive || std::fabs(any.currentState - 0.3f) > 1e-6f)
+        return fail("left-only action set leaked right-hand input");
+    scopedSync.countActiveActionSets = 2;
+    if (syncActions(session, &scopedSync) != XR_SUCCESS ||
+        XR_FAILED(readSqueeze(rightHand, r)) || XR_FAILED(readSqueeze(XR_NULL_PATH, any)) ||
+        !r.isActive || std::fabs(any.currentState - 0.7f) > 1e-6f)
+        return fail("separate hand activations did not combine");
+    scopedSync.countActiveActionSets = 1;
+    scoped[0].subactionPath = userHead;
+    if (syncActions(session, &scopedSync) != XR_ERROR_PATH_UNSUPPORTED)
+        return fail("action sync accepted an undeclared subaction path");
     if (!send_control_command("grip l 0\ngrip r 0")) return fail("squeeze reset acknowledgement");
 
     XrActionsSyncInfo inactiveSync{XR_TYPE_ACTIONS_SYNC_INFO};
@@ -842,10 +1087,15 @@ int main(int argc, char** argv) {
         || inactiveSqueeze.currentState != 0.0f)
         return fail("inactive two-hand action did not return zero state");
 
-    if (swapchain) api.get<PFN_xrDestroySwapchain>("xrDestroySwapchain")(swapchain);
+    const auto destroySwapchain = api.get<PFN_xrDestroySwapchain>("xrDestroySwapchain");
+    if (eyes[0]) destroySwapchain(eyes[0]);
+    if (eyes[1] && eyes[1] != eyes[0]) destroySwapchain(eyes[1]);
+    if (depth) destroySwapchain(depth);
+    if (space) api.get<PFN_xrDestroySpace>("xrDestroySpace")(space);
     api.get<PFN_xrDestroySession>("xrDestroySession")(session);
     api.get<PFN_xrDestroyInstance>("xrDestroyInstance")(api.instance);
     api.instance = XR_NULL_HANDLE;
+    if (api.layer) FreeLibrary(api.layer);
     FreeLibrary(api.runtime);
     std::printf("PASS: %s (%s) exercised lifecycle, menu down/up edges and two-hand subactions\n",
                 graphics.name.c_str(), sizeof(void*) == 8 ? "x64" : "x86");

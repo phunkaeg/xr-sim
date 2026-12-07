@@ -119,6 +119,7 @@ static XrResult impl_EnumerateInstanceExtensionProperties(const char* layerName,
         {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME, XR_KHR_vulkan_enable_SPEC_VERSION},
         {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME, XR_KHR_vulkan_enable2_SPEC_VERSION},
         {XR_MND_HEADLESS_EXTENSION_NAME, XR_MND_headless_SPEC_VERSION},
+        {XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME, XR_KHR_composition_layer_depth_SPEC_VERSION},
         {XR_XRSIM_D3D9_ENABLE_EXTENSION_NAME, XR_XRSIM_D3D9_ENABLE_SPEC_VERSION},
         {XR_XRSIM_D3D10_ENABLE_EXTENSION_NAME, XR_XRSIM_D3D10_ENABLE_SPEC_VERSION},
     };
@@ -153,7 +154,7 @@ static XrResult impl_CreateInstance(const XrInstanceCreateInfo* info,
     if (!headset_config_load_once()) return XR_ERROR_INITIALIZATION_FAILED;
 
     bool d3d9 = false, d3d10 = false, d3d11 = false, d3d12 = false;
-    bool opengl = false, vulkan = false, vulkan2 = false, headless = false;
+    bool opengl = false, vulkan = false, vulkan2 = false, headless = false, depth = false;
     for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
         const char* ext = info->enabledExtensionNames[i];
         if (strcmp(ext, XR_KHR_D3D11_ENABLE_EXTENSION_NAME) == 0)
@@ -163,6 +164,7 @@ static XrResult impl_CreateInstance(const XrInstanceCreateInfo* info,
         else if (strcmp(ext, XR_KHR_VULKAN_ENABLE_EXTENSION_NAME) == 0) vulkan = true;
         else if (strcmp(ext, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME) == 0) vulkan2 = true;
         else if (strcmp(ext, XR_MND_HEADLESS_EXTENSION_NAME) == 0) headless = true;
+        else if (strcmp(ext, XR_KHR_COMPOSITION_LAYER_DEPTH_EXTENSION_NAME) == 0) depth = true;
         else if (strcmp(ext, XR_XRSIM_D3D9_ENABLE_EXTENSION_NAME) == 0) d3d9 = true;
         else if (strcmp(ext, XR_XRSIM_D3D10_ENABLE_EXTENSION_NAME) == 0) d3d10 = true;
         else {
@@ -182,6 +184,7 @@ static XrResult impl_CreateInstance(const XrInstanceCreateInfo* info,
     g.vulkanEnabled = vulkan;
     g.vulkan2Enabled = vulkan2;
     g.headlessEnabled = headless;
+    g.depthEnabled = depth;
     g.d3d9RequirementsCalled = false;
     g.d3d10RequirementsCalled = false;
     g.d3d11RequirementsCalled = false;

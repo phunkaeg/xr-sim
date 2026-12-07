@@ -288,6 +288,5 @@ const char* session_state_name(XrSessionState s);
 bool session_is_running();
 
 // The committed rig, published once per frame (xrsim_frame.cpp).
-const Rig& committed_rig();
 
 } // namespace xrsim

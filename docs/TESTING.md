@@ -25,6 +25,21 @@ Each renderer test verifies:
 
 The headless test omits swapchain steps by design.
 
+The probe checks begin without wait, a second wait blocked until begin,
+discarding an unfinished frame with a fresh wait, and waking a parked
+wait with `step off`. The graphics probe moves the head during a pipelined
+wait and checks the original frame's located pose against its first sample.
+Action tests cover left-only activation, the union of both hands, and an
+undeclared action-set subaction path.
+
+The graphics probes submit located left/right views, using a two-slice array
+or a separate swapchain for each eye. They require rejection of a previously
+unreleased image, a release before wait, and an out-of-bounds right-eye
+rectangle before accepting a valid pair. D3D11 also exercises an accepted
+color-and-depth pair and rejects incomplete or invalid depth metadata. The
+basic renderer probes validate the submission contract. The optional XR-TAPE
+integration probe additionally draws known D3D11 eye colors and verifies pixels.
+
 The profile probe runs in a fresh process for each case because boot geometry
 is intentionally immutable. In both x86 and x64 it verifies the unchanged
 built-in defaults, explicit and state-directory profile discovery, distinct

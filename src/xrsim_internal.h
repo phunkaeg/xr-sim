@@ -45,6 +45,8 @@ struct SimSwapchain {
     VkImage vkImages[kMaxSwapchainImages] = {};
     VkDeviceMemory vkMemory[kMaxSwapchainImages] = {};
     bool acquired = false;
+    bool waited = false;
+    bool depth = false;
     uint32_t acquiredIndex = 0;
     uint32_t nextIndex = 0;
     uint32_t lastReleased = 0;
@@ -150,6 +152,7 @@ struct Globals {
     bool vulkanEnabled = false;
     bool vulkan2Enabled = false;
     bool headlessEnabled = false;
+    bool depthEnabled = false;
     bool d3d9RequirementsCalled = false;
     bool d3d10RequirementsCalled = false;
     bool d3d11RequirementsCalled = false;
@@ -245,7 +248,8 @@ ID3D11DeviceContext* graphics_d3d11_context();
 bool space_pose(const SimSpace& space, const FrameSnapshot& snap, Pose& out, bool& tracked);
 
 // The published snapshot (xrsim_frame.cpp).
-const FrameSnapshot& snapshot();
+FrameSnapshot snapshot();
+void snapshot_at(XrTime time, FrameSnapshot& out);
 void snapshot_copy(FrameSnapshot& out);
 void snapshot_set_rig(const Rig& rig);
 void recenter_local_space();
@@ -285,7 +289,8 @@ void session_pump_state();
 
 // Pacing control (xrsim_frame.cpp).
 void pacing_grant(uint32_t frames);
-void pacing_wake();                    // config changed - re-evaluate, no error
+Pacing pacing_read();
+void pacing_configure(Pacing config);
 void pacing_abort();                   // the session is going away - unblock with an error
 void pacing_reset_for_new_session();
 
@@ -297,6 +302,7 @@ struct SimLayer {
     XrEyeVisibility eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     uint32_t viewCount = 0;
     XrCompositionLayerProjectionView views[2] = {};
+    XrCompositionLayerDepthInfoKHR depth[2] = {};
     XrPosef pose{};
     XrExtent2Df size{};
     XrSwapchainSubImage sub{};

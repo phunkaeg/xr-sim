@@ -28,6 +28,13 @@ does not produce images. The original high-fidelity compositor is retained for
 D3D11. Extending image capture does not require changing the simulation core;
 it requires a backend readback/composition implementation.
 
+`XR_KHR_composition_layer_depth` is available for headless submission testing
+with a graphics binding that can allocate depth swapchains. xr-sim checks the
+depth range, clip planes, released subimages, and presence of depth for both
+eyes. D3D11 capture JSON records the number of depth views. The capture images
+use color and pose/FOV reprojection only, so use a headset runtime to validate
+depth-based reprojection and occlusion.
+
 ## Direct3D 9 and 10
 
 Include `include/xrsim/xrsim_extensions.h`, enable the private extension, call

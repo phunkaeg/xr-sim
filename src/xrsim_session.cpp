@@ -242,7 +242,6 @@ static XrResult impl_CreateSession(XrInstance instance, const XrSessionCreateInf
 
     compositor_init();
     actions_reset_session();
-    pacing_reset_for_new_session();
 
     *out = make_session_handle();
     set_state_locked(XR_SESSION_STATE_IDLE);
@@ -253,6 +252,7 @@ static XrResult impl_CreateSession(XrInstance instance, const XrSessionCreateInf
 void session_destroy_all() {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_alive) return;
+    pacing_abort();
     g_alive = false;
     g_running = false;
 
@@ -272,7 +272,6 @@ static XrResult impl_DestroySession(XrSession session) noexcept {
     // Unblock anything parked in the pacing gate first. A destroy that arrives
     // while xrWaitFrame is waiting must make it return, not deadlock - hello32
     // destroys a still-running session, so this path is on the M2 route.
-    pacing_abort();
     session_destroy_all();
     return XR_SUCCESS;
 }
@@ -286,6 +285,7 @@ static XrResult impl_BeginSession(XrSession session, const XrSessionBeginInfo* i
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_running) return XR_ERROR_SESSION_RUNNING;
     if (g_state != XR_SESSION_STATE_READY) return XR_ERROR_SESSION_NOT_READY;
+    pacing_reset_for_new_session();
     g_running = true;
     set_state_locked(XR_SESSION_STATE_SYNCHRONIZED);
     XRSIM_LOG("xrsim: session running - the app is now paced by the simulated headset");
@@ -296,6 +296,7 @@ static XrResult impl_EndSession(XrSession session) noexcept {
     if (!session_valid(session)) return XR_ERROR_HANDLE_INVALID;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_running) return XR_ERROR_SESSION_NOT_RUNNING;
+    pacing_abort();
     g_running = false;
     g_framesSubmitted = 0;
     g_framesAtFocusLoss = 0;
@@ -439,7 +440,7 @@ bool space_pose(const SimSpace& space, const FrameSnapshot& snap, Pose& out, boo
     }
 }
 
-static XrResult impl_LocateSpace(XrSpace space, XrSpace baseSpace, XrTime,
+static XrResult impl_LocateSpace(XrSpace space, XrSpace baseSpace, XrTime time,
                                  XrSpaceLocation* location) noexcept {
     if (!location) return XR_ERROR_VALIDATION_FAILURE;
     SimSpace* a = space_get(space);
@@ -447,7 +448,7 @@ static XrResult impl_LocateSpace(XrSpace space, XrSpace baseSpace, XrTime,
     if (!a || !b) return XR_ERROR_HANDLE_INVALID;
 
     FrameSnapshot snap;
-    snapshot_copy(snap);
+    snapshot_at(time, snap);
 
     Pose pa, pb;
     bool trackedA = true, trackedB = true;
@@ -516,6 +517,7 @@ static XrResult impl_CreateSwapchain(XrSession session, const XrSwapchainCreateI
     sc.height = info->height;
     sc.arraySize = info->arraySize;
     sc.format = info->format;
+    sc.depth = (info->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
     const XrResult result = graphics_create_swapchain(sc, info);
     if (XR_FAILED(result)) {
         graphics_destroy_swapchain(sc);
@@ -567,6 +569,7 @@ static XrResult impl_AcquireSwapchainImage(XrSwapchain handle,
     if (!index) return XR_ERROR_VALIDATION_FAILURE;
     if (sc->acquired) return XR_ERROR_CALL_ORDER_INVALID;
     sc->acquired = true;
+    sc->waited = false;
     sc->acquiredIndex = sc->nextIndex;
     sc->nextIndex = (sc->nextIndex + 1) % sc->imageCount;
     ++sc->acquiresThisFrame;
@@ -579,10 +582,11 @@ static XrResult impl_WaitSwapchainImage(XrSwapchain handle,
     std::lock_guard<std::mutex> lock(g_mutex);
     SimSwapchain* sc = swapchain_get(handle);
     if (!sc) return XR_ERROR_HANDLE_INVALID;
-    if (!sc->acquired) return XR_ERROR_CALL_ORDER_INVALID;
+    if (!sc->acquired || sc->waited) return XR_ERROR_CALL_ORDER_INVALID;
     // The mod passes XR_INFINITE_DURATION here. The sim never actually makes an
     // image wait, so this returns immediately - and that is deliberate: an
     // unbounded wait is the one thing this runtime must never do.
+    sc->waited = true;
     return XR_SUCCESS;
 }
 
@@ -591,8 +595,9 @@ static XrResult impl_ReleaseSwapchainImage(XrSwapchain handle,
     std::lock_guard<std::mutex> lock(g_mutex);
     SimSwapchain* sc = swapchain_get(handle);
     if (!sc) return XR_ERROR_HANDLE_INVALID;
-    if (!sc->acquired) return XR_ERROR_CALL_ORDER_INVALID;
+    if (!sc->acquired || !sc->waited) return XR_ERROR_CALL_ORDER_INVALID;
     sc->acquired = false;
+    sc->waited = false;
     sc->lastReleased = sc->acquiredIndex;
     sc->everReleased = true;
     sc->releasedOnFrame = static_cast<uint32_t>(g_gate.ended.load() + 1);
