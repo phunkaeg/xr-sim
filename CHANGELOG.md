@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Fixed frame ordering so `xrBeginFrame` requires a successful wait and the
+  next wait can return after begin while the previous frame is still rendering.
+  View location and compositor captures preserve the correct frame's pose and
+  FOV when waits and rendering overlap.
+- Fixed step pacing so `step off` or `pace free` wakes a parked
+  `xrWaitFrame` without waiting for the starvation timeout.
+- Fixed per-hand action-set activation in `xrSyncActions`. A left-only sync
+  excludes right-hand input from both the right-hand state and the aggregate.
+- Added stereo submission validation for released swapchain images, image
+  rectangles, array indices, and acquire/wait/release order.
+- Added `XR_KHR_composition_layer_depth` submission and validation. The D3D11
+  capture records depth-view counts and uses color with pose/FOV reprojection.
+  Depth-based reprojection remains outside simulator coverage.
+- Extended the x86/x64 renderer probes to submit stereo projection layers.
+  Added regression coverage for pipelined frame poses, step-mode wakeups,
+  per-hand action filtering, and D3D11 color-and-depth submissions.
 - Added strict, versioned boot-time headset profiles with per-eye recommended
   and maximum image dimensions, system identity, and asymmetric FOV.
 - Added x86/x64 regressions for default, valid, malformed, non-finite,
